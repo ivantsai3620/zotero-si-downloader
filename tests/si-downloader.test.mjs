@@ -295,6 +295,208 @@ test("buildArticleURLs maps non-PRL APS journals (e.g., PhysRevB -> prb)", () =>
   assert.ok(!urls.some((u) => u.includes("/prl/supplemental/")));
 });
 
+test("target identity helpers normalize DOIs, %2F escapes, Nature tokens, and Elsevier PIIs", () => {
+  assert.equal(
+    internal.normalizeDOI("https://doi.org/10.1002%2FADMA.202400001."),
+    "10.1002/adma.202400001"
+  );
+  assert.equal(internal.normalizePII("s0092-8674(24)00111-1"), "S0092867424001111");
+
+  const target = internal.normalizeTargetIdentity({
+    doi: "10.1038/S41586-024-00001-1;",
+    pii: "S0092867424001111",
+  });
+  assert.equal(target.doi, "10.1038/s41586-024-00001-1");
+  assert.equal(target.natureToken, "41586:2024:1");
+  assert.equal(target.pii, "S0092867424001111");
+
+  const encodedIds = internal.extractIdentifiersFromURL(
+    "https://onlinelibrary.wiley.com/action/downloadSupplement?doi=10.1002%2Fadma.202400001&file=adma202400001-sup-0001.pdf"
+  );
+  assert.deepEqual(Array.from(encodedIds.dois), ["10.1002/adma.202400001"]);
+});
+
+test("extractFulltextURLsFromHTML excludes foreign Wiley sidebar links and keeps target wiley-constructed-ft top-ranked", () => {
+  const targetDOI = "10.1002/adma.202400001";
+  const baseURL = `https://onlinelibrary.wiley.com/doi/${targetDOI}`;
+  const rawHTML = `
+    <html>
+      <head><meta name="citation_doi" content="${targetDOI}"></head>
+      <body>
+        <aside class="related-articles">
+          <a href="https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/adma.202299999">Download PDF</a>
+        </aside>
+      </body>
+    </html>
+  `;
+  const domLinks = [
+    {
+      url: "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1002/adma.202299999",
+      label: "Download PDF",
+      context: "Recommended article",
+    },
+    {
+      url: "https://onlinelibrary.wiley.com/doi/epdf/10.1002/adma.202299999",
+      label: "View PDF",
+      context: "Sidebar recommendation",
+    },
+  ];
+
+  const results = Array.from(
+    internal.extractFulltextURLsFromHTML(null, rawHTML, baseURL, "Wiley", targetDOI, domLinks)
+  );
+  assert.ok(!results.some((r) => r.url.includes("10.1002/adma.202299999")));
+  assert.equal(results[0]?.source, "wiley-constructed-ft");
+  assert.equal(results[0]?.url, `https://onlinelibrary.wiley.com/doi/pdfdirect/${targetDOI}`);
+});
+
+test("scanDocumentAndLinks and createCollector reject foreign Nature MOESM SI links even with force: true", () => {
+  const targetDOI = "10.1038/s41586-024-00001-1";
+  const baseURL = "https://www.nature.com/articles/s41586-024-00001-1";
+  const foreignURL = "https://static-content.springer.com/esm/art/MediaObjects/41586_2023_99999_MOESM1_ESM.pdf";
+  const targetURL = "https://static-content.springer.com/esm/art/MediaObjects/41586_2024_00001_MOESM1_ESM.pdf";
+
+  const collector = internal.createCollector(baseURL, { doi: targetDOI });
+  collector.add(foreignURL, { context: "Supporting Information", force: true });
+  assert.equal(collector.candidates.length, 0);
+
+  const rawHTML = `
+    <html>
+      <head><meta name="citation_doi" content="${targetDOI}"></head>
+      <body>
+        <section id="supplementary-information">
+          <a href="${targetURL}">Supplementary Information 1</a>
+        </section>
+        <aside>
+          <a href="${foreignURL}">Related Paper SI</a>
+        </aside>
+      </body>
+    </html>
+  `;
+  const domLinks = [
+    { url: foreignURL, label: "Related SI", context: "Supporting Information" },
+    { url: targetURL, label: "Supplementary Information", context: "Supporting Information" },
+  ];
+
+  internal.scanDocumentAndLinks(null, rawHTML, baseURL, collector, domLinks, { doi: targetDOI });
+  const urls = Array.from(collector.candidates).map((c) => c.url);
+  assert.deepEqual(urls, [targetURL]);
+});
+
+test("Elsevier foreign-PII links and unscoped links from mismatched citation_doi pages are rejected while target constructed links remain", () => {
+  const targetPII = "S0092867424001111";
+  const targetDOI = "10.1016/j.cell.2024.01.001";
+  const foreignPII = "S0092867423009999";
+  const baseURL = `https://www.sciencedirect.com/science/article/pii/${targetPII}`;
+  const foreignMmcURL = `https://ars.els-cdn.com/content/image/1-s2.0-${foreignPII}-mmc1.pdf`;
+  const unscopedOpaqueURL = "https://cdn.example.org/files/opaque_si_999.pdf";
+
+  // 1) Direct foreign-PII rejection on collector (even with force: true)
+  const piiCollector = internal.createCollector(baseURL, { pii: targetPII });
+  piiCollector.add(foreignMmcURL, { context: "Supporting Information", force: true });
+  assert.equal(piiCollector.candidates.length, 0);
+
+  // 2) Redirected / mismatched citation_doi page rejects both foreign-PII and unscoped links
+  const mismatchedHTML = `
+    <html>
+      <head>
+        <meta name="citation_doi" content="10.1016/j.cell.2023.99.999">
+        <meta name="citation_pdf_url" content="https://cdn.example.org/files/wrong_article.pdf">
+      </head>
+      <body>
+        <a href="${foreignMmcURL}">Multimedia component 1</a>
+        <a href="${unscopedOpaqueURL}">Supporting Information</a>
+        <p>Download Acrobat PDF file (2MB) — Multimedia component 1</p>
+      </body>
+    </html>
+  `;
+  const mismatchCollector = internal.createCollector(baseURL, { doi: targetDOI, pii: targetPII });
+  internal.scanDocumentAndLinks(
+    null,
+    mismatchedHTML,
+    baseURL,
+    mismatchCollector,
+    [
+      { url: foreignMmcURL, label: "SI PDF", context: "Supporting Information" },
+      { url: unscopedOpaqueURL, label: "Supporting Information PDF", context: "Supporting Information" },
+    ],
+    { doi: targetDOI, pii: targetPII }
+  );
+  assert.equal(mismatchCollector.candidates.length, 0);
+
+  // Target-constructed Elsevier link still succeeds even after mismatched page scan
+  const item = makeItem({ url: baseURL, DOI: targetDOI });
+  internal.addElsevierConstructedLinks(mismatchedHTML, item, baseURL, mismatchCollector, null);
+  assert.deepEqual(
+    Array.from(mismatchCollector.candidates).map((c) => c.url),
+    [`https://ars.els-cdn.com/content/image/1-s2.0-${targetPII}-mmc1.pdf`]
+  );
+
+  // 3) Fulltext extractor also rejects unscoped links on mismatched page while keeping target constructed URL
+  const wileyMismatched = Array.from(
+    internal.extractFulltextURLsFromHTML(
+      null,
+      mismatchedHTML,
+      "https://onlinelibrary.wiley.com/doi/10.1002/adma.202400001",
+      "Wiley",
+      "10.1002/adma.202400001",
+      [{ url: "https://cdn.example.org/files/wrong_article.pdf", label: "Download PDF", context: "Full Text PDF" }]
+    )
+  );
+  assert.ok(!wileyMismatched.some((r) => r.url.includes("wrong_article.pdf")));
+  assert.equal(wileyMismatched[0]?.source, "wiley-constructed-ft");
+});
+
+test("opaque CDN URLs without embedded DOI or PII pass when page identity matches or is absent", () => {
+  const targetDOI = "10.1021/jacs.4c01234";
+  const baseURL = `https://pubs.acs.org/doi/${targetDOI}`;
+  const opaqueSI = "https://ndownloader.figshare.com/files/55512345";
+  const opaquePDF = "https://cdn.publisher.example/download/article-main.pdf";
+
+  const matchingHTML = `
+    <html>
+      <head><meta name="citation_doi" content="${targetDOI}"></head>
+      <body><a href="${opaqueSI}">Supporting Information</a></body>
+    </html>
+  `;
+  const collector = internal.createCollector(baseURL, { doi: targetDOI });
+  internal.scanDocumentAndLinks(
+    null,
+    matchingHTML,
+    baseURL,
+    collector,
+    [{ url: opaqueSI, label: "Supporting Information PDF", context: "Supporting Information" }],
+    { doi: targetDOI }
+  );
+  assert.ok(Array.from(collector.candidates).some((c) => c.url === opaqueSI));
+
+  const ftMatching = Array.from(
+    internal.extractFulltextURLsFromHTML(
+      null,
+      matchingHTML,
+      baseURL,
+      "ACS",
+      targetDOI,
+      [{ url: opaquePDF, label: "Download PDF", context: "Full Text PDF" }]
+    )
+  );
+  assert.ok(ftMatching.some((r) => r.url === opaquePDF));
+
+  // Page without citation_doi metadata also preserves opaque CDN links
+  const neutralHTML = "<html><body><p>Article body</p></body></html>";
+  const ftNeutral = Array.from(
+    internal.extractFulltextURLsFromHTML(
+      null,
+      neutralHTML,
+      "https://publisher.example/article",
+      "Publisher",
+      targetDOI,
+      [{ url: opaquePDF, label: "Download PDF", context: "Full Text PDF" }]
+    )
+  );
+  assert.ok(ftNeutral.some((r) => r.url === opaquePDF));
+});
+
 test(
   "regression: isChallengeText should not false-positive on normal article HTML embedding recaptcha",
   { todo: "Track for fix/zotero7-compat PR: guard against recaptcha widgets on real article pages" },
