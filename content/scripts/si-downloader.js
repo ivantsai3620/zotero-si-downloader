@@ -376,6 +376,256 @@
     return "";
   }
 
+  function decodeIdentifierEscapes(raw) {
+    return String(raw || "")
+      .replace(/%2f/gi, "/")
+      .replace(/%3a/gi, ":")
+      .replace(/%28/gi, "(")
+      .replace(/%29/gi, ")")
+      .replace(/%2b/gi, "+")
+      .replace(/%2d/gi, "-")
+      .replace(/%2e/gi, ".")
+      .replace(/%5f/gi, "_");
+  }
+
+  function normalizeDOI(raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      s = decodeURIComponent(s);
+    } catch (_) {
+      s = decodeIdentifierEscapes(s);
+    }
+    s = s.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "");
+    const m = s.match(/10\.\d{4,9}\/[^\s"'<>?#&]+/i);
+    if (!m) return "";
+    return m[0].replace(/[\s.,;:)\]}]+$/g, "").replace(/\/+$/g, "").toLowerCase();
+  }
+
+  function normalizePII(raw) {
+    const s = decodeIdentifierEscapes(String(raw || "").trim()).replace(/[^A-Z0-9]/gi, "").toUpperCase();
+    return /^[SB][0-9A-Z]{9,24}$/.test(s) ? s : "";
+  }
+
+  function normalizeNatureYear(yearStr) {
+    const y = String(yearStr || "").replace(/\D/g, "");
+    if (y.length === 4) return y;
+    if (y.length === 3 && y.startsWith("0")) return `2${y}`;
+    if (y.length === 2) return `${Number(y) >= 70 ? "19" : "20"}${y}`;
+    return y;
+  }
+
+  function makeNatureToken(journal, year, article) {
+    const j = String(journal || "").replace(/^0+/, "") || "0";
+    const y = normalizeNatureYear(year);
+    const a = String(article || "").replace(/^0+/, "") || "0";
+    if (!j || !y || !a) return "";
+    return `${j}:${y}:${a}`;
+  }
+
+  function extractNatureSpringerTokens(raw) {
+    const text = decodeIdentifierEscapes(raw);
+    const tokens = new Set();
+    let m;
+    // Nature / Springer DOI or article slug: s41586-024-00001-1
+    const slugRe = /(?:^|[^A-Za-z0-9])s(\d{4,6})-(\d{2,4})-(\d{1,7})(?:-[\dxX])?(?=$|[^A-Za-z0-9])/gi;
+    while ((m = slugRe.exec(text))) {
+      const tok = makeNatureToken(m[1], m[2], m[3]);
+      if (tok) tokens.add(tok);
+    }
+    // Nature / Springer ESM filename: 41586_2024_00001_MOESM1_ESM.pdf
+    const moesmRe = /(?:^|[^A-Za-z0-9])(\d{4,6})_(\d{4})_(\d{1,7})_MOESM\d*/gi;
+    while ((m = moesmRe.exec(text))) {
+      const tok = makeNatureToken(m[1], m[2], m[3]);
+      if (tok) tokens.add(tok);
+    }
+    return [...tokens];
+  }
+
+  function normalizeTargetIdentity(target) {
+    if (!target) {
+      return { doi: "", pii: "", natureToken: "", hasTarget: false };
+    }
+    const rawDOI = typeof target === "string" ? target : target.doi || target.targetDOI || "";
+    const rawPII = typeof target === "string" ? "" : target.pii || target.targetPII || "";
+    const doi = normalizeDOI(rawDOI);
+    const pii = normalizePII(rawPII);
+    const natureToken = doi ? extractNatureSpringerTokens(doi)[0] || "" : "";
+    return {
+      doi,
+      pii,
+      natureToken,
+      hasTarget: Boolean(doi || pii || natureToken),
+    };
+  }
+
+  function cleanExtractedURLDOI(rawMatch) {
+    let d = String(rawMatch || "")
+      .replace(/\/(?:suppl_file|mediaobjects|full|abstract|epdf|pdf|pdfdirect|suppinfo|references|metrics|download|assets?|files?|figures?|tables?)(?:\/.*)?$/i, "")
+      .replace(/\/[^/]+\.(?:pdf|docx?|rtf|zip|html?|xml|json)$/i, "")
+      .replace(/\.(?:pdf|docx?|rtf|zip|html?|xml|json)$/i, "")
+      .replace(/[\s.,;:)\]}]+$/g, "")
+      .replace(/\/+$/g, "")
+      .toLowerCase();
+    return /^10\.\d{4,9}\/\S+/.test(d) ? d : "";
+  }
+
+  function extractIdentifiersFromURL(rawURL) {
+    const text = decodeIdentifierEscapes(rawURL);
+    const dois = new Set();
+    const piis = new Set();
+    const natureTokens = new Set(extractNatureSpringerTokens(text));
+
+    let m;
+    const doiRe = /10\.\d{4,9}\/[^\s"'<>?#&]+/gi;
+    while ((m = doiRe.exec(text))) {
+      const cleaned = cleanExtractedURLDOI(m[0]);
+      if (cleaned) dois.add(cleaned);
+    }
+
+    const piiPathRe = /\/pii\/([SB][0-9A-Z()-]{9,25})/gi;
+    while ((m = piiPathRe.exec(text))) {
+      const p = normalizePII(m[1]);
+      if (p) piis.add(p);
+    }
+    const piiMmcRe = /1-s2\.0-([SB][0-9A-Z]{9,24})/gi;
+    while ((m = piiMmcRe.exec(text))) {
+      const p = normalizePII(m[1]);
+      if (p) piis.add(p);
+    }
+    const piiQueryRe = /[?&]pii=([SB][0-9A-Z()-]{9,25})/gi;
+    while ((m = piiQueryRe.exec(text))) {
+      const p = normalizePII(m[1]);
+      if (p) piis.add(p);
+    }
+
+    return {
+      dois: [...dois],
+      piis: [...piis],
+      natureTokens: [...natureTokens],
+    };
+  }
+
+  function matchesTargetIdentity(identifiers, target) {
+    const t = target?.hasTarget !== undefined ? target : normalizeTargetIdentity(target);
+    if (!t.hasTarget || !identifiers) {
+      return { matched: false, conflict: false, reason: "" };
+    }
+    let matched = false;
+    if (t.doi && identifiers.dois?.length) {
+      for (const d of identifiers.dois) {
+        if (d === t.doi || d.startsWith(`${t.doi}/`)) {
+          matched = true;
+        } else {
+          return { matched: false, conflict: true, reason: `doi-conflict:${d}` };
+        }
+      }
+    }
+    if (t.natureToken && identifiers.natureTokens?.length) {
+      for (const tok of identifiers.natureTokens) {
+        if (tok === t.natureToken) {
+          matched = true;
+        } else {
+          return { matched: false, conflict: true, reason: `nature-token-conflict:${tok}` };
+        }
+      }
+    }
+    if (t.pii && identifiers.piis?.length) {
+      for (const p of identifiers.piis) {
+        if (p === t.pii) {
+          matched = true;
+        } else {
+          return { matched: false, conflict: true, reason: `pii-conflict:${p}` };
+        }
+      }
+    }
+    return { matched, conflict: false, reason: "" };
+  }
+
+  function extractAttrFromTag(tag, attrName) {
+    const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+    const m = String(tag || "").match(re);
+    return m ? m[1] || m[2] || m[3] || "" : "";
+  }
+
+  function checkPageIdentity(doc, rawHTML, baseURL, target) {
+    const t = target?.hasTarget !== undefined ? target : normalizeTargetIdentity(target);
+    if (!t.hasTarget) {
+      return { matched: false, conflict: false, reason: "" };
+    }
+    const dois = new Set();
+    const piis = new Set();
+    const natureTokens = new Set();
+
+    const addFromMetaDOI = (val) => {
+      const d = normalizeDOI(val);
+      if (d) {
+        dois.add(d);
+        for (const tok of extractNatureSpringerTokens(d)) natureTokens.add(tok);
+      }
+    };
+    const addFromMetaPII = (val) => {
+      const p = normalizePII(val);
+      if (p) piis.add(p);
+    };
+    const addFromURL = (val) => {
+      if (!val) return;
+      const ids = extractIdentifiersFromURL(val);
+      for (const d of ids.dois) dois.add(d);
+      for (const p of ids.piis) piis.add(p);
+      for (const tok of ids.natureTokens) natureTokens.add(tok);
+    };
+
+    if (doc?.querySelectorAll) {
+      try {
+        for (const meta of doc.querySelectorAll('meta[name="citation_doi"], meta[name="prism.doi"], meta[name="dc.identifier"], meta[name="DC.Identifier"], meta[property="citation_doi"]')) {
+          addFromMetaDOI(meta.getAttribute?.("content") || "");
+        }
+        for (const meta of doc.querySelectorAll('meta[name="citation_pii"]')) {
+          addFromMetaPII(meta.getAttribute?.("content") || "");
+        }
+        for (const lnk of doc.querySelectorAll('link[rel="canonical"]')) {
+          addFromURL(lnk.getAttribute?.("href") || "");
+        }
+      } catch (_) {}
+    }
+
+    if (rawHTML) {
+      const headSlice = stripLargeDataURIs(String(rawHTML)).slice(0, 60000);
+      let m;
+      const metaTagRe = /<meta\b[^>]{1,600}>/gi;
+      while ((m = metaTagRe.exec(headSlice))) {
+        const tag = m[0];
+        const name = (extractAttrFromTag(tag, "name") || extractAttrFromTag(tag, "property")).toLowerCase();
+        if (!name) continue;
+        const content = extractAttrFromTag(tag, "content");
+        if (!content) continue;
+        if (name === "citation_doi" || name === "prism.doi" || name === "dc.identifier") {
+          addFromMetaDOI(content);
+        } else if (name === "citation_pii") {
+          addFromMetaPII(content);
+        }
+      }
+      const linkTagRe = /<link\b[^>]{1,600}>/gi;
+      while ((m = linkTagRe.exec(headSlice))) {
+        const tag = m[0];
+        const rel = extractAttrFromTag(tag, "rel").toLowerCase();
+        if (rel === "canonical") {
+          addFromURL(extractAttrFromTag(tag, "href"));
+        }
+      }
+    }
+
+    if (baseURL) {
+      addFromURL(baseURL);
+    }
+
+    return matchesTargetIdentity(
+      { dois: [...dois], piis: [...piis], natureTokens: [...natureTokens] },
+      t
+    );
+  }
+
   function detectPublisher(item, doi, url) {
     const s = `${doi} ${url} ${item.getField("libraryCatalog") || ""} ${item.getField("publicationTitle") || ""}`.toLowerCase();
     if (/pubs\.acs\.org|^10\.1021\/|\b10\.1021\//.test(s)) return "ACS";
@@ -610,10 +860,11 @@
     return new win.DOMParser().parseFromString(String(html || ""), "text/html");
   }
 
-  function createCollector(baseURL) {
+  function createCollector(baseURL, target = null) {
     const candidates = [];
     const seen = new Set();
     const baseClean = String(baseURL || "").replace(/#.*$/, "");
+    const targetIdentity = normalizeTargetIdentity(target);
 
     function add(rawURL, opts = {}) {
       if (!rawURL || String(rawURL).trim().startsWith("#")) return;
@@ -623,6 +874,10 @@
       // Never add the article HTML page itself or non-SI noise URLs
       if (baseClean && urlNoHash === baseClean) return;
       if (NON_SI_URL_NOISE_RE.test(urlNoHash)) return;
+      if (targetIdentity.hasTarget) {
+        if (matchesTargetIdentity(extractIdentifiersFromURL(urlNoHash), targetIdentity).conflict) return;
+        if (opts.filename && matchesTargetIdentity(extractIdentifiersFromURL(opts.filename), targetIdentity).conflict) return;
+      }
 
       const context = `${opts.context || ""} ${opts.title || ""} ${opts.filename || ""}`.replace(/\s+/g, " ").trim();
       const filename = filenameFromURL(url, opts.filename || "");
@@ -676,7 +931,7 @@
       });
     }
 
-    return { candidates, add };
+    return { candidates, add, target: targetIdentity };
   }
 
   function extractNodeContext(node) {
@@ -697,7 +952,21 @@
     return String(raw || "").replace(/data:[^"'\s<>]{200,}/gi, "data:omitted");
   }
 
-  function scanDocumentAndLinks(doc, rawHTML, baseURL, collector, domLinks = []) {
+  function scanDocumentAndLinks(doc, rawHTML, baseURL, collector, domLinks = [], target = null) {
+    const targetIdentity = normalizeTargetIdentity(target || collector?.target);
+    if (targetIdentity.hasTarget && checkPageIdentity(doc, rawHTML, baseURL, targetIdentity).conflict) {
+      return;
+    }
+
+    const addCandidate = (rawURL, opts = {}) => {
+      if (targetIdentity.hasTarget) {
+        const resolved = cleanURL(rawURL, opts.baseURL || baseURL) || String(rawURL || "");
+        if (matchesTargetIdentity(extractIdentifiersFromURL(resolved), targetIdentity).conflict) return;
+        if (opts.filename && matchesTargetIdentity(extractIdentifiersFromURL(opts.filename), targetIdentity).conflict) return;
+      }
+      collector.add(rawURL, opts);
+    };
+
     const specialSelectors = [
       ".article_content-left .suppl-anchor",
       "a[href*='/doi/suppl/']",
@@ -740,7 +1009,7 @@
           const isLanding =
             /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw) ||
             (!ext && /rel=["']?supplemental-data/i.test(node.outerHTML || ""));
-          collector.add(raw, {
+          addCandidate(raw, {
             baseURL,
             context: ctx,
             filename: node.getAttribute("download") || "",
@@ -766,7 +1035,7 @@
           const fn = filenameFromURL(raw, node.getAttribute?.("download") || "");
           const ext = extensionFromName(fn);
           const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw);
-          collector.add(raw, {
+          addCandidate(raw, {
             baseURL,
             context: ctx,
             filename: node.getAttribute?.("download") || "",
@@ -785,7 +1054,7 @@
       const ctx = `${item.label || ""} ${item.context || ""} ${item.download || ""}`;
       if (!SI_URL_RE.test(raw) && !SI_TEXT_RE.test(ctx) && !/supplemental-data/i.test(item.rel || "")) continue;
       const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw);
-      collector.add(raw, {
+      addCandidate(raw, {
         baseURL,
         context: ctx,
         filename: item.download || "",
@@ -811,7 +1080,7 @@
           if (/^1-s2\.0-/i.test(m)) m = `https://ars.els-cdn.com/content/image/${m}`;
           else if (/^\/content\/image\//i.test(m)) m = `https://ars.els-cdn.com${m}`;
           const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(m);
-          collector.add(m, {
+          addCandidate(m, {
             baseURL,
             context: `raw-html ${m}`,
             force: true,
@@ -851,7 +1120,7 @@
 
   function addElsevierConstructedLinks(html, item, baseURL, collector, parsedDoc = null) {
     const safeHTML = stripLargeDataURIs(html);
-    const pii = getPII(item, `${baseURL} ${safeHTML.slice(0, 25000)}`);
+    const pii = collector?.target?.pii || getPII(item, `${baseURL} ${safeHTML.slice(0, 25000)}`);
     if (!pii || (!safeHTML && !parsedDoc)) return;
     const rawText = parsedDoc?.body?.textContent || safeHTML.replace(/<[^>]{1,2000}>/g, " ");
     const text = normalizeEscapes(rawText).replace(/\s+/g, " ");
@@ -1707,11 +1976,15 @@
         extractAndDownloadFromAuthBrowser(browser, snap) {
           return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
-          const collector = createCollector(baseURL);
+          const target = {
+            doi: context.doi || getDOI(parentItem),
+            pii: context.pii || getPII(parentItem),
+          };
+          const collector = createCollector(baseURL, target);
           const doc = snap?.html ? parseHTML(snap.html) : null;
-          scanDocumentAndLinks(doc, snap?.html || "", baseURL, collector, snap?.domLinks || []);
+          scanDocumentAndLinks(doc, snap?.html || "", baseURL, collector, snap?.domLinks || [], target);
           if (context.publisher === "Wiley") {
-            addWileyConstructedLinks(snap?.html || "", baseURL, context.doi, collector);
+            addWileyConstructedLinks(snap?.html || "", baseURL, target.doi, collector);
           } else if (context.publisher === "Elsevier") {
             addElsevierConstructedLinks(snap?.html || "", parentItem, baseURL, collector, doc);
           }
@@ -1725,7 +1998,7 @@
               try {
                 const sub = await httpText(land.url, baseURL);
                 if (sub.text && !isChallengeText("", sub.text)) {
-                  scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, []);
+                  scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, [], target);
                 }
               } catch (_) {}
             }
@@ -1934,8 +2207,9 @@
     return { downloaded, skipped, names };
   }
 
-  async function scanLocalHTMLSnapshots(parentItem, publisher, doi, fallbackURL, collector) {
+  async function scanLocalHTMLSnapshots(parentItem, publisher, doi, fallbackURL, collector, target = null) {
     try {
+      const targetIdentity = target || collector?.target || { doi: doi || getDOI(parentItem), pii: getPII(parentItem) };
       const ids = parentItem.getAttachments?.() || [];
       const atts = ids.length ? Zotero.Items.get(ids) : [];
       for (const att of atts) {
@@ -1950,7 +2224,7 @@
         if (!html || isChallengeText("", html.slice(0, 30000))) continue;
         const base = cleanURL(att.getField("url") || fallbackURL) || fallbackURL;
         const doc = parseHTML(html);
-        scanDocumentAndLinks(doc, html, base, collector, []);
+        scanDocumentAndLinks(doc, html, base, collector, [], targetIdentity);
         if (publisher === "Wiley") addWileyConstructedLinks(html, base, doi, collector);
         if (publisher === "Elsevier") addElsevierConstructedLinks(html, parentItem, base, collector, doc);
       }
@@ -1966,6 +2240,8 @@
       return { status: "error", downloaded: 0, message: `✗ 当前文献所在文库不支持写入附件：${shortTitle}` };
     }
     const doi = getDOI(parentItem);
+    const pii = getPII(parentItem);
+    const target = { doi, pii };
     const originalURL = parentItem.getField("url") || "";
     const publisher = detectPublisher(parentItem, doi, originalURL);
     const urls = buildArticleURLs(parentItem, publisher, doi, originalURL);
@@ -1974,11 +2250,11 @@
       return { status: "error", message: `✗ 缺少 DOI 与网址，无法定位 SI：${shortTitle}` };
     }
 
-    const collector = createCollector(urls[0] || (doi ? `https://doi.org/${doi}` : ""));
+    const collector = createCollector(urls[0] || (doi ? `https://doi.org/${doi}` : ""), target);
     const figshareLimiter = { count: 0 };
 
     // Fast path 0: Mine any local Zotero Connector HTML Snapshot already saved under the item
-    await scanLocalHTMLSnapshots(parentItem, publisher, doi, urls[0] || originalURL, collector);
+    await scanLocalHTMLSnapshots(parentItem, publisher, doi, urls[0] || originalURL, collector, target);
 
     // Fast path 1: For ACS papers, Figshare public API often yields direct SI PDFs cleanly without touching Cloudflare!
     if (publisher === "ACS" && doi) {
@@ -2009,7 +2285,7 @@
           }
           fetchedAnyCleanPage = true;
           const base = resp.finalURL || u;
-          scanDocumentAndLinks(doc, resp.text, base, collector, []);
+          scanDocumentAndLinks(doc, resp.text, base, collector, [], target);
           if (publisher === "Wiley") addWileyConstructedLinks(resp.text, base, doi, collector);
           if (publisher === "Elsevier") addElsevierConstructedLinks(resp.text, parentItem, base, collector, doc);
           if (collector.candidates.some((c) => !c.landing)) break;
@@ -2038,7 +2314,7 @@
             authReason = `访问 SI 列表页触发验证（${publisher}，HTTP ${sub.status || "Challenge"}），请在下方完成人工验证。`;
             continue;
           }
-          scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, []);
+          scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, [], target);
         } catch (err) {
           const st = err?.status || 0;
           if (st === 401 || st === 403 || st === 429 || st === 503) {
@@ -2160,6 +2436,7 @@
       const authRes = await openInteractiveAuthDialog(parentItem, {
         publisher,
         doi,
+        pii,
         initialURL: openURL,
         reasonText,
         blockedCandidates,
@@ -2656,7 +2933,11 @@
     };
   }
 
-  function extractFulltextURLsFromHTML(doc, rawHTML, baseURL, publisher, doi, domLinks = []) {
+  function extractFulltextURLsFromHTML(doc, rawHTML, baseURL, publisher, doi, domLinks = [], target = null) {
+    const targetIdentity = normalizeTargetIdentity({
+      doi: (typeof target === "object" && target ? target.doi : "") || doi,
+      pii: (typeof target === "object" && target ? target.pii : "") || "",
+    });
     const found = [];
     const seen = new Set();
     const push = (rawURL, priority = 60, source = "dom") => {
@@ -2668,12 +2949,17 @@
       if (/wiley\.com\/doi\/epdf\//i.test(u)) {
         u = u.replace(/\/doi\/epdf\//i, "/doi/pdfdirect/");
       }
+      if (targetIdentity.hasTarget && matchesTargetIdentity(extractIdentifiersFromURL(u), targetIdentity).conflict) {
+        return;
+      }
       if (seen.has(u)) return;
       seen.add(u);
       found.push({ url: u, priority, source, referrer: baseURL });
     };
 
-    if (doc) {
+    const pageConflict = targetIdentity.hasTarget && checkPageIdentity(doc, rawHTML, baseURL, targetIdentity).conflict;
+
+    if (!pageConflict && doc) {
       for (const meta of doc.querySelectorAll('meta[name="citation_pdf_url"], meta[name="wkhealth_pdf_url"]')) {
         const c = meta.getAttribute("content");
         if (c) push(c, 98, "meta-citation-pdf");
@@ -2710,19 +2996,21 @@
       }
     }
 
-    for (const item of domLinks || []) {
-      const u = item.url || "";
-      const ctx = `${item.label || ""} ${item.context || ""}`;
-      if (SI_TEXT_RE.test(ctx) || SI_URL_RE.test(u)) continue;
-      if (
-        /\/doi\/pdfdirect\/|\/doi\/pdf\/|\/doi\/epdf\/|\/pdfft\b|\/articlepdf\/|\/content\/pdf\/|\.pdf(?:[?#]|$)/i.test(u) ||
-        /\b(?:download\s+pdf|full[\s-]*text\s+pdf|view\s+pdf)\b/i.test(ctx)
-      ) {
-        push(u, 80, "live-dom-ft");
+    if (!pageConflict) {
+      for (const item of domLinks || []) {
+        const u = item.url || "";
+        const ctx = `${item.label || ""} ${item.context || ""}`;
+        if (SI_TEXT_RE.test(ctx) || SI_URL_RE.test(u)) continue;
+        if (
+          /\/doi\/pdfdirect\/|\/doi\/pdf\/|\/doi\/epdf\/|\/pdfft\b|\/articlepdf\/|\/content\/pdf\/|\.pdf(?:[?#]|$)/i.test(u) ||
+          /\b(?:download\s+pdf|full[\s-]*text\s+pdf|view\s+pdf)\b/i.test(ctx)
+        ) {
+          push(u, 80, "live-dom-ft");
+        }
       }
     }
 
-    if (rawHTML) {
+    if (!pageConflict && rawHTML) {
       const norm = normalizeEscapes(stripLargeDataURIs(rawHTML));
       const pats = [
         /citation_pdf_url["']\s+content=["']([^"']+)["']/gi,
@@ -2871,14 +3159,19 @@
         extractAndDownloadFromAuthBrowser(browser, snap) {
           return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
+          const target = {
+            doi: context.doi || getDOI(parentItem),
+            pii: context.pii || getPII(parentItem),
+          };
           const doc = snap?.html ? parseHTML(snap.html) : null;
           const extracted = extractFulltextURLsFromHTML(
             doc,
             snap?.html || "",
             baseURL,
             context.publisher,
-            context.doi,
-            snap?.domLinks || []
+            target.doi,
+            snap?.domLinks || [],
+            target
           );
           const merged = [...extracted];
           const seenU = new Set(merged.map((x) => x.url));
@@ -3174,6 +3467,7 @@
     const authRes = await openFulltextInteractiveAuthDialog(parentItem, {
       publisher,
       doi,
+      pii: getPII(parentItem),
       initialURL: openURL,
       reasonText: reasonParts.join(""),
       blockedCandidates: blockedCandidates.length ? blockedCandidates : preferredDirect ? [preferredDirect] : [],
@@ -3951,6 +4245,12 @@
       isLikelySIChild,
       getDOI,
       getPII,
+      normalizeDOI,
+      normalizePII,
+      normalizeTargetIdentity,
+      extractIdentifiersFromURL,
+      matchesTargetIdentity,
+      checkPageIdentity,
       detectPublisher,
       buildArticleURLs,
       isChallengeText,
